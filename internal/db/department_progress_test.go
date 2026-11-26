@@ -5,7 +5,7 @@ import (
 	"testing"
 )
 
-func TestListDepartmentProgressUsesManagerAndMembers(t *testing.T) {
+func TestDeptProgressCustomStages(t *testing.T) {
 	dir := t.TempDir()
 	sqlDB, err := Open(filepath.Join(dir, "dept-progress.db"))
 	if err != nil {
@@ -13,43 +13,45 @@ func TestListDepartmentProgressUsesManagerAndMembers(t *testing.T) {
 	}
 	defer sqlDB.Close()
 
-	mapping, err := UpsertWecomDepartments(sqlDB, []WecomDepartmentInput{
-		{ID: 10, Name: "研发部"},
-		{ID: 20, Name: "市场部"},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	rdID := mapping[10]
-	mkID := mapping[20]
-
-	if err := ReplaceAppUsers(sqlDB, []AppUser{
-		{UserID: "mgr1", Name: "经理", DepartmentIDs: []int64{rdID}, Sources: "party:10"},
-		{UserID: "m1", Name: "成员甲", DepartmentIDs: []int64{mkID}, Sources: "party:20"},
-	}); err != nil {
-		t.Fatal(err)
-	}
-
 	projectID, err := CreateProject(sqlDB, Project{
-		Year:          "2026",
-		WorkNo:        "DP-1",
-		Name:          "部门进度测试",
-		ManagerUserID: "mgr1",
-		ManagerName:   "经理",
+		Year:   "2026",
+		WorkNo: "DP-1",
+		Name:   "部门进度测试",
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := ReplaceProjectMembers(sqlDB, projectID, []ProjectMember{
-		{UserID: "m1", Name: "成员甲"},
-	}); err != nil {
+
+	if err := SaveDeptProgressColumnKeys(sqlDB, []string{"3D设计", "油漆", "不存在的列", "采购品进度"}); err != nil {
 		t.Fatal(err)
 	}
-
-	result, err := ListDepartmentProgress(sqlDB, "2026")
+	keys, err := LoadDeptProgressColumnKeys(sqlDB)
 	if err != nil {
 		t.Fatal(err)
 	}
+	if len(keys) != 2 || keys[0] != "3D设计" || keys[1] != "油漆" {
+		t.Fatalf("keys=%v, want [3D设计 油漆]", keys)
+	}
+
+	prog := 40
+	if err := UpsertStageProgress(sqlDB, projectID, StageKeyProcurement, &prog, false, false, "admin"); err != nil {
+		t.Fatal(err)
+	}
+	if err := UpsertStageProgress(sqlDB, projectID, "3D设计", nil, true, false, "admin"); err != nil {
+		t.Fatal(err)
+	}
+
+	result, err := ListDepartmentProgress(sqlDB, "2026", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(result.Columns) != 3 {
+		t.Fatalf("columns=%+v, want 3 (采购品+2)", result.Columns)
+	}
+	if !result.Columns[0].Fixed || result.Columns[0].Key != StageKeyProcurement {
+		t.Fatalf("first column=%+v", result.Columns[0])
+	}
+
 	var row *ProjectDepartmentProgressRow
 	for i := range result.Projects {
 		if result.Projects[i].ProjectID == projectID {
@@ -58,16 +60,28 @@ func TestListDepartmentProgressUsesManagerAndMembers(t *testing.T) {
 		}
 	}
 	if row == nil {
-		t.Fatalf("missing project %d in %+v", projectID, result.Projects)
+		t.Fatal("missing project")
 	}
-	if len(row.Departments) != 2 {
-		t.Fatalf("departments=%+v, want 2", row.Departments)
+	if row.Status == "" {
+		t.Fatal("status empty")
+	}
+	proc := row.Cells[StageKeyProcurement]
+	if proc.IsNA || proc.Progress == nil || *proc.Progress != 40 {
+		t.Fatalf("采购品进度=%+v", proc)
+	}
+	design := row.Cells["3D设计"]
+	if !design.IsNA || design.Progress != nil {
+		t.Fatalf("3D设计=%+v, want is_na", design)
+	}
+	paint := row.Cells["油漆"]
+	if paint.IsNA || paint.Progress != nil {
+		t.Fatalf("油漆未填=%+v", paint)
 	}
 
-	if err := UpsertDepartmentProgress(sqlDB, projectID, rdID, 40, "admin"); err != nil {
+	if err := UpsertStageProgress(sqlDB, projectID, "3D设计", nil, false, true, "admin"); err != nil {
 		t.Fatal(err)
 	}
-	result, err = ListDepartmentProgress(sqlDB, "2026")
+	result, err = ListDepartmentProgress(sqlDB, "2026", row.Status)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -79,21 +93,20 @@ func TestListDepartmentProgressUsesManagerAndMembers(t *testing.T) {
 		}
 	}
 	if row == nil {
-		t.Fatal("project missing after upsert")
+		t.Fatalf("status filter missing project; count=%d", len(result.Projects))
 	}
-	found := false
-	for _, d := range row.Departments {
-		if d.DepartmentID == rdID {
-			found = true
-			if d.Progress == nil || *d.Progress != 40 {
-				t.Fatalf("研发进度=%v, want 40", d.Progress)
-			}
-		}
-		if d.DepartmentID == mkID && d.Progress != nil {
-			t.Fatalf("市场部尚未填写，progress 应为 nil")
-		}
+	design = row.Cells["3D设计"]
+	if design.IsNA || design.Progress != nil {
+		t.Fatalf("cleared cell=%+v", design)
 	}
-	if !found {
-		t.Fatal("missing 研发部 cell")
+
+	empty, err := ListDepartmentProgress(sqlDB, "2026", "已完结")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range empty.Projects {
+		if p.ProjectID == projectID {
+			t.Fatalf("未完结项目不应出现在已完结筛选中: %+v", p)
+		}
 	}
 }

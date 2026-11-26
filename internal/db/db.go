@@ -197,6 +197,17 @@ func migrate(db *sql.DB) error {
 			FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE,
 			FOREIGN KEY (department_id) REFERENCES departments(id) ON DELETE CASCADE
 		)`,
+		// 自定义阶段进度（表头可选部门/工序；采购品进度为固定首列）
+		`CREATE TABLE IF NOT EXISTS project_stage_progress (
+			project_id INTEGER NOT NULL,
+			stage_key TEXT NOT NULL,
+			progress INTEGER NOT NULL DEFAULT 0,
+			is_na INTEGER NOT NULL DEFAULT 0,
+			updated_at TEXT NOT NULL,
+			updated_by TEXT NOT NULL DEFAULT '',
+			PRIMARY KEY (project_id, stage_key),
+			FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE
+		)`,
 	}
 	for _, s := range stmts {
 		if _, err := db.Exec(s); err != nil {

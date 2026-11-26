@@ -2,46 +2,85 @@ package db
 
 import (
 	"database/sql"
+	"encoding/json"
 	"fmt"
-	"sort"
 	"strings"
 	"time"
 )
 
-// DeptProgressCell 某项目下某个参与部门的进度。
-// Progress 为 nil 表示尚未填写。
+const (
+	SettingDeptProgressColumns = "dept_progress_columns"
+	StageKeyProcurement        = "采购品进度"
+)
+
+// DeptProgressStageCatalog 可自定义添加的阶段（表头候选，不含固定首列「采购品进度」）。
+var DeptProgressStageCatalog = []string{
+	"3D设计",
+	"3D评审",
+	"3D改修",
+	"长周期采购品下单（含电气）",
+	"2D下图",
+	"外购品下单",
+	"电气设计",
+	"电气外购件下单",
+	"加工制造",
+	"检测",
+	"油漆",
+	"装配",
+	"电气装配",
+	"精度检测",
+	"预集成",
+	"电气调试",
+	"机器人调试",
+	"点检",
+	"拆线打包",
+	"运输",
+}
+
+// DeptProgressColumn 表头一列。
+type DeptProgressColumn struct {
+	Key   string `json:"key"`
+	Label string `json:"label"`
+	Fixed bool   `json:"fixed,omitempty"`
+}
+
+// DeptProgressCell 某项目某阶段单元格。
+// Progress 为 nil 且 IsNA=false 表示尚未填写；IsNA=true 表示横杠（不适用）。
 type DeptProgressCell struct {
-	DepartmentID   int64  `json:"department_id"`
-	DepartmentName string `json:"department_name"`
-	Progress       *int   `json:"progress"`
-	UpdatedAt      string `json:"updated_at,omitempty"`
-	UpdatedBy      string `json:"updated_by,omitempty"`
+	StageKey  string `json:"stage_key"`
+	Progress  *int   `json:"progress"`
+	IsNA      bool   `json:"is_na"`
+	UpdatedAt string `json:"updated_at,omitempty"`
+	UpdatedBy string `json:"updated_by,omitempty"`
 }
 
 // ProjectDepartmentProgressRow 部门进度表一行（一个项目）。
 type ProjectDepartmentProgressRow struct {
-	ProjectID   int64              `json:"project_id"`
-	Year        string             `json:"year"`
-	WorkNo      string             `json:"work_no"`
-	Name        string             `json:"name"`
-	Departments []DeptProgressCell `json:"departments"`
+	ProjectID int64                       `json:"project_id"`
+	Year      string                      `json:"year"`
+	WorkNo    string                      `json:"work_no"`
+	Name      string                      `json:"name"`
+	Status    string                      `json:"status"`
+	Cells     map[string]DeptProgressCell `json:"cells"`
 }
 
-type storedDeptProgress struct {
+type storedStageProgress struct {
 	Progress  int
+	IsNA      bool
 	UpdatedAt string
 	UpdatedBy string
 }
 
-// DepartmentProgressResult 部门进度列表及可选年度。
+// DepartmentProgressResult 部门进度列表及表头配置。
 type DepartmentProgressResult struct {
+	Catalog  []DeptProgressColumn          `json:"catalog"`
+	Columns  []DeptProgressColumn          `json:"columns"`
 	Projects []ProjectDepartmentProgressRow `json:"projects"`
-	Years    []string                       `json:"years"`
+	Years    []string                      `json:"years"`
 }
 
-// ListDepartmentProgress 按年度返回项目及参与部门进度。
-// 参与部门 = 项目负责人 + 项目成员（含子任务成员）的主部门去重。
-func ListDepartmentProgress(sqlDB *sql.DB, year string) (*DepartmentProgressResult, error) {
+// ListDepartmentProgress 按年度/完成状态返回项目及自定义阶段进度。
+func ListDepartmentProgress(sqlDB *sql.DB, year, status string) (*DepartmentProgressResult, error) {
 	projects, err := ListProjects(sqlDB)
 	if err != nil {
 		return nil, err
@@ -49,172 +88,192 @@ func ListDepartmentProgress(sqlDB *sql.DB, year string) (*DepartmentProgressResu
 	years := collectProjectYears(projects)
 	projects = filterProjectsByYear(projects, year)
 
-	userMainDept, err := mapUserMainDepartments(sqlDB)
+	selected, err := LoadDeptProgressColumnKeys(sqlDB)
+	if err != nil {
+		return nil, err
+	}
+	columns := BuildDeptProgressColumns(selected)
+
+	stored, err := loadAllStageProgress(sqlDB)
 	if err != nil {
 		return nil, err
 	}
 
-	stored, err := loadAllDepartmentProgress(sqlDB)
-	if err != nil {
-		return nil, err
-	}
-
+	status = strings.TrimSpace(status)
 	out := make([]ProjectDepartmentProgressRow, 0, len(projects))
 	for _, p := range projects {
-		members, err := ListProjectMembers(sqlDB, p.ID)
-		if err != nil {
-			return nil, err
+		SyncProjectStatus(&p)
+		if status != "" && p.Status != status {
+			continue
 		}
-		people := ProjectRecipients(p, members)
-		deptMap := make(map[int64]string)
-		for _, person := range people {
-			ref, ok := userMainDept[strings.TrimSpace(person.UserID)]
-			if !ok || ref.ID <= 0 {
-				continue
-			}
-			deptMap[ref.ID] = ref.Name
-		}
-
-		cells := make([]DeptProgressCell, 0, len(deptMap))
-		for id, name := range deptMap {
-			cell := DeptProgressCell{
-				DepartmentID:   id,
-				DepartmentName: name,
-			}
-			if s, ok := stored[progressKey{ProjectID: p.ID, DepartmentID: id}]; ok {
-				prog := s.Progress
-				cell.Progress = &prog
+		cells := make(map[string]DeptProgressCell, len(columns))
+		for _, col := range columns {
+			cell := DeptProgressCell{StageKey: col.Key}
+			if s, ok := stored[stageProgressKey{ProjectID: p.ID, StageKey: col.Key}]; ok {
+				cell.IsNA = s.IsNA
 				cell.UpdatedAt = s.UpdatedAt
 				cell.UpdatedBy = s.UpdatedBy
+				if !s.IsNA {
+					prog := s.Progress
+					cell.Progress = &prog
+				}
 			}
-			cells = append(cells, cell)
+			cells[col.Key] = cell
 		}
-		sort.Slice(cells, func(i, j int) bool {
-			li := strings.ToLower(cells[i].DepartmentName)
-			lj := strings.ToLower(cells[j].DepartmentName)
-			if li != lj {
-				return li < lj
-			}
-			return cells[i].DepartmentID < cells[j].DepartmentID
-		})
-
 		out = append(out, ProjectDepartmentProgressRow{
-			ProjectID:   p.ID,
-			Year:        p.Year,
-			WorkNo:      p.WorkNo,
-			Name:        p.Name,
-			Departments: cells,
+			ProjectID: p.ID,
+			Year:      p.Year,
+			WorkNo:    p.WorkNo,
+			Name:      p.Name,
+			Status:    p.Status,
+			Cells:     cells,
 		})
 	}
-	return &DepartmentProgressResult{Projects: out, Years: years}, nil
+
+	return &DepartmentProgressResult{
+		Catalog:  catalogColumns(),
+		Columns:  columns,
+		Projects: out,
+		Years:    years,
+	}, nil
 }
 
-type progressKey struct {
-	ProjectID    int64
-	DepartmentID int64
+func catalogColumns() []DeptProgressColumn {
+	out := make([]DeptProgressColumn, 0, len(DeptProgressStageCatalog))
+	for _, name := range DeptProgressStageCatalog {
+		out = append(out, DeptProgressColumn{Key: name, Label: name})
+	}
+	return out
 }
 
-func loadAllDepartmentProgress(sqlDB *sql.DB) (map[progressKey]storedDeptProgress, error) {
+// BuildDeptProgressColumns 固定首列「采购品进度」+ 已选自定义阶段（按候选目录顺序）。
+func BuildDeptProgressColumns(selected []string) []DeptProgressColumn {
+	cols := []DeptProgressColumn{{
+		Key:   StageKeyProcurement,
+		Label: StageKeyProcurement,
+		Fixed: true,
+	}}
+	want := make(map[string]bool, len(selected))
+	for _, k := range selected {
+		k = strings.TrimSpace(k)
+		if k == "" || k == StageKeyProcurement {
+			continue
+		}
+		want[k] = true
+	}
+	for _, name := range DeptProgressStageCatalog {
+		if want[name] {
+			cols = append(cols, DeptProgressColumn{Key: name, Label: name})
+		}
+	}
+	return cols
+}
+
+// LoadDeptProgressColumnKeys 读取已配置的自定义表头键（不含采购品进度）。
+func LoadDeptProgressColumnKeys(sqlDB *sql.DB) ([]string, error) {
+	m, err := listAppSettingsMap(sqlDB)
+	if err != nil {
+		return nil, err
+	}
+	raw := strings.TrimSpace(m[SettingDeptProgressColumns])
+	if raw == "" {
+		return nil, nil
+	}
+	var keys []string
+	if err := json.Unmarshal([]byte(raw), &keys); err != nil {
+		return nil, fmt.Errorf("表头配置损坏: %w", err)
+	}
+	return normalizeSelectedKeys(keys), nil
+}
+
+// SaveDeptProgressColumnKeys 保存自定义表头（仅候选目录内的键，按目录顺序）。
+func SaveDeptProgressColumnKeys(sqlDB *sql.DB, keys []string) error {
+	normalized := normalizeSelectedKeys(keys)
+	raw, err := json.Marshal(normalized)
+	if err != nil {
+		return err
+	}
+	now := time.Now().Format(time.RFC3339)
+	tx, err := sqlDB.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if err := upsertAppSetting(tx, SettingDeptProgressColumns, string(raw), now); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func normalizeSelectedKeys(keys []string) []string {
+	want := make(map[string]bool, len(keys))
+	for _, k := range keys {
+		k = strings.TrimSpace(k)
+		if k == "" || k == StageKeyProcurement {
+			continue
+		}
+		want[k] = true
+	}
+	out := make([]string, 0, len(DeptProgressStageCatalog))
+	for _, name := range DeptProgressStageCatalog {
+		if want[name] {
+			out = append(out, name)
+		}
+	}
+	return out
+}
+
+func IsValidDeptProgressStage(stageKey string) bool {
+	stageKey = strings.TrimSpace(stageKey)
+	if stageKey == StageKeyProcurement {
+		return true
+	}
+	for _, name := range DeptProgressStageCatalog {
+		if name == stageKey {
+			return true
+		}
+	}
+	return false
+}
+
+type stageProgressKey struct {
+	ProjectID int64
+	StageKey  string
+}
+
+func loadAllStageProgress(sqlDB *sql.DB) (map[stageProgressKey]storedStageProgress, error) {
 	rows, err := sqlDB.Query(
-		`SELECT project_id, department_id, progress, updated_at, updated_by
-		 FROM project_department_progress`,
+		`SELECT project_id, stage_key, progress, is_na, updated_at, updated_by
+		 FROM project_stage_progress`,
 	)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 
-	out := make(map[progressKey]storedDeptProgress)
+	out := make(map[stageProgressKey]storedStageProgress)
 	for rows.Next() {
-		var key progressKey
-		var s storedDeptProgress
-		if err := rows.Scan(&key.ProjectID, &key.DepartmentID, &s.Progress, &s.UpdatedAt, &s.UpdatedBy); err != nil {
+		var key stageProgressKey
+		var s storedStageProgress
+		var isNA int
+		if err := rows.Scan(&key.ProjectID, &key.StageKey, &s.Progress, &isNA, &s.UpdatedAt, &s.UpdatedBy); err != nil {
 			return nil, err
 		}
+		s.IsNA = isNA != 0
 		out[key] = s
 	}
 	return out, rows.Err()
 }
 
-// mapUserMainDepartments 读取成员主部门：优先 app_users.department_id，
-// 若为空则取 app_user_departments 中按名称排序的第一个。
-func mapUserMainDepartments(sqlDB *sql.DB) (map[string]userDeptRef, error) {
-	out := make(map[string]userDeptRef)
-
-	rows, err := sqlDB.Query(`
-		SELECT u.userid, u.department_id, COALESCE(d.name, '')
-		FROM app_users u
-		LEFT JOIN departments d ON d.id = u.department_id
-		WHERE u.active=1 AND u.department_id > 0`)
-	if err != nil {
-		return nil, err
-	}
-	for rows.Next() {
-		var userid, name string
-		var id int64
-		if err := rows.Scan(&userid, &id, &name); err != nil {
-			rows.Close()
-			return nil, err
-		}
-		userid = strings.TrimSpace(userid)
-		name = strings.TrimSpace(name)
-		if userid == "" || id <= 0 {
-			continue
-		}
-		if name == "" {
-			name = "（未命名部门）"
-		}
-		out[userid] = userDeptRef{ID: id, Name: name}
-	}
-	if err := rows.Err(); err != nil {
-		rows.Close()
-		return nil, err
-	}
-	rows.Close()
-
-	// 没有 department_id 的成员：从多对多表补一个
-	fallback, err := sqlDB.Query(`
-		SELECT ud.userid, d.id, d.name
-		FROM app_user_departments ud
-		INNER JOIN departments d ON d.id = ud.department_id
-		INNER JOIN app_users u ON u.userid = ud.userid AND u.active=1
-		ORDER BY ud.userid, d.name COLLATE NOCASE, d.id`)
-	if err != nil {
-		return nil, err
-	}
-	defer fallback.Close()
-	for fallback.Next() {
-		var userid, name string
-		var id int64
-		if err := fallback.Scan(&userid, &id, &name); err != nil {
-			return nil, err
-		}
-		userid = strings.TrimSpace(userid)
-		if userid == "" || id <= 0 {
-			continue
-		}
-		if _, ok := out[userid]; ok {
-			continue
-		}
-		name = strings.TrimSpace(name)
-		if name == "" {
-			name = "（未命名部门）"
-		}
-		out[userid] = userDeptRef{ID: id, Name: name}
-	}
-	return out, fallback.Err()
-}
-
-// UpsertDepartmentProgress 写入或更新某项目某部门进度（0–100）。
-func UpsertDepartmentProgress(sqlDB *sql.DB, projectID, departmentID int64, progress int, updatedBy string) error {
+// UpsertStageProgress 写入阶段进度：isNA=true 为横杠；否则 progress 须为 0–100。
+// clear=true 时删除该单元格（恢复未填写）。
+func UpsertStageProgress(sqlDB *sql.DB, projectID int64, stageKey string, progress *int, isNA, clear bool, updatedBy string) error {
 	if projectID <= 0 {
 		return fmt.Errorf("无效的项目")
 	}
-	if departmentID <= 0 {
-		return fmt.Errorf("无效的部门")
-	}
-	if progress < 0 || progress > 100 {
-		return fmt.Errorf("进度须为 0–100 的整数")
+	stageKey = strings.TrimSpace(stageKey)
+	if !IsValidDeptProgressStage(stageKey) {
+		return fmt.Errorf("无效的阶段列")
 	}
 	if _, err := GetProject(sqlDB, projectID); err != nil {
 		if err == sql.ErrNoRows {
@@ -222,23 +281,45 @@ func UpsertDepartmentProgress(sqlDB *sql.DB, projectID, departmentID int64, prog
 		}
 		return err
 	}
-	var deptName string
-	if err := sqlDB.QueryRow(`SELECT name FROM departments WHERE id=?`, departmentID).Scan(&deptName); err != nil {
-		if err == sql.ErrNoRows {
-			return fmt.Errorf("部门不存在")
-		}
+
+	if clear {
+		_, err := sqlDB.Exec(
+			`DELETE FROM project_stage_progress WHERE project_id=? AND stage_key=?`,
+			projectID, stageKey,
+		)
 		return err
 	}
 
 	now := time.Now().Format(time.RFC3339)
+	updatedBy = strings.TrimSpace(updatedBy)
+	if isNA {
+		_, err := sqlDB.Exec(
+			`INSERT INTO project_stage_progress (project_id, stage_key, progress, is_na, updated_at, updated_by)
+			 VALUES (?, ?, 0, 1, ?, ?)
+			 ON CONFLICT(project_id, stage_key) DO UPDATE SET
+			   progress=0,
+			   is_na=1,
+			   updated_at=excluded.updated_at,
+			   updated_by=excluded.updated_by`,
+			projectID, stageKey, now, updatedBy,
+		)
+		return err
+	}
+	if progress == nil {
+		return fmt.Errorf("请提供 progress（0–100）或 is_na")
+	}
+	if *progress < 0 || *progress > 100 {
+		return fmt.Errorf("进度须为 0–100 的整数")
+	}
 	_, err := sqlDB.Exec(
-		`INSERT INTO project_department_progress (project_id, department_id, progress, updated_at, updated_by)
-		 VALUES (?, ?, ?, ?, ?)
-		 ON CONFLICT(project_id, department_id) DO UPDATE SET
+		`INSERT INTO project_stage_progress (project_id, stage_key, progress, is_na, updated_at, updated_by)
+		 VALUES (?, ?, ?, 0, ?, ?)
+		 ON CONFLICT(project_id, stage_key) DO UPDATE SET
 		   progress=excluded.progress,
+		   is_na=0,
 		   updated_at=excluded.updated_at,
 		   updated_by=excluded.updated_by`,
-		projectID, departmentID, progress, now, strings.TrimSpace(updatedBy),
+		projectID, stageKey, *progress, now, updatedBy,
 	)
 	return err
 }
