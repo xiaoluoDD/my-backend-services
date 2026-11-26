@@ -3,6 +3,7 @@ package db
 import (
 	"database/sql"
 	"fmt"
+	"strings"
 	"time"
 )
 
@@ -56,6 +57,25 @@ func GetProject(db *sql.DB, id int64) (Project, error) {
 		`SELECT id, year, work_no, name, manager_userid, manager_name,
 		        group_chat, group_chat_id, status, start_date, end_date, tasks, updated_at
 		 FROM projects WHERE id=?`, id,
+	).Scan(
+		&p.ID, &p.Year, &p.WorkNo, &p.Name, &p.ManagerUserID, &p.ManagerName,
+		&p.GroupChat, &p.GroupChatID, &p.Status, &p.StartDate, &p.EndDate, &p.Tasks, &p.UpdatedAt,
+	)
+	return p, err
+}
+
+// GetProjectByWorkNo 按工番号精确匹配项目（业务约定：一个工番号对应一个项目）。
+func GetProjectByWorkNo(db *sql.DB, workNo string) (Project, error) {
+	workNo = strings.TrimSpace(workNo)
+	if workNo == "" {
+		return Project{}, sql.ErrNoRows
+	}
+	var p Project
+	err := db.QueryRow(
+		`SELECT id, year, work_no, name, manager_userid, manager_name,
+		        group_chat, group_chat_id, status, start_date, end_date, tasks, updated_at
+		 FROM projects WHERE work_no=?
+		 ORDER BY id DESC LIMIT 1`, workNo,
 	).Scan(
 		&p.ID, &p.Year, &p.WorkNo, &p.Name, &p.ManagerUserID, &p.ManagerName,
 		&p.GroupChat, &p.GroupChatID, &p.Status, &p.StartDate, &p.EndDate, &p.Tasks, &p.UpdatedAt,
