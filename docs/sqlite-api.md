@@ -19,7 +19,7 @@
 | GET/POST | `/api/wecom/preview-main-departments` | 实时拉取企微 `main_department` 做主部门对照（只读，不落库） |
 | GET | `/api/department-progress?year=&status=` | 部门进度表：自定义阶段列（首列固定「采购品进度」）+ 项目单元格；`status` 按完成状态筛选 |
 | PUT | `/api/department-progress` | 管理员：写单元格 `{project_id,stage_key,progress\|is_na\|clear}`；或配置表头 `{columns:["3D设计",…]}` |
-| POST | `/api/integrations/erp/procurement-progress` | ERP 推送采购品进度：Header `X-Api-Key: ProjectShow-ERP-2026`（可用 `ERP_API_KEY` 覆盖）；Body `{work_no,progress}`（0–100），按工番号写入「采购品进度」。详见 [erp-procurement-progress.md](./erp-procurement-progress.md) |
+| POST | `/api/integrations/erp/procurement-progress` | ERP 推送采购品进度：Header `X-Api-Key: ProjectShow-ERP-2026`；单条 `{work_no,progress}` 或批量 `{items:[{work_no,progress},…]}`（最多 200）。详见 [erp-procurement-progress.md](./erp-procurement-progress.md) |
 | GET | `/api/wecom/users` | 返回已保存的成员列表 |
 | GET | `/api/wecom/stats` | 人数、上次同步、`corp_info` |
 | GET | `/api/db/export` | JSON 导出（项目、成员、统计） |

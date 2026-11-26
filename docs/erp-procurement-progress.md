@@ -8,12 +8,26 @@
 - **Header**
   - `Content-Type: application/json`
   - `X-Api-Key: ProjectShow-ERP-2026`（可用环境变量 `ERP_API_KEY` 覆盖；未设置时用此默认值）
-- **Body**
+
+## 单条 Body
 
 ```json
 {
   "work_no": "GW25095",
   "progress": 80
+}
+```
+
+## 批量 Body
+
+一次最多 **200** 条：
+
+```json
+{
+  "items": [
+    { "work_no": "GW25095", "progress": 80 },
+    { "work_no": "GW26001", "progress": 50 }
+  ]
 }
 ```
 
@@ -24,7 +38,7 @@
 
 ## 响应
 
-成功 `200`：
+### 单条成功 `200`
 
 ```json
 {
@@ -36,22 +50,52 @@
 }
 ```
 
+### 批量 `200`
+
+部分失败仍返回 200，看每条 `results`：
+
+```json
+{
+  "ok": false,
+  "msg": "批量处理完成",
+  "count": 2,
+  "success": 1,
+  "failed": 1,
+  "results": [
+    { "ok": true, "work_no": "GW25095", "progress": 80, "project_id": 123 },
+    { "ok": false, "work_no": "NOPE", "error": "未找到工番号" }
+  ]
+}
+```
+
+全部成功时顶层 `"ok": true`。
+
 | HTTP | 含义 |
 |------|------|
-| 200 | 已写入「采购品进度」列 |
-| 400 | 缺字段或 progress 非法 |
+| 200 | 单条成功，或批量已处理（看 results） |
+| 400 | 缺字段、progress 非法、items 空/超限 |
 | 401 | API Key 无效 |
-| 404 | 未找到工番号 |
+| 404 | 单条时未找到工番号 |
 | 405 | 非 POST |
-| 503 | 服务未配置 `ERP_API_KEY` |
 
 ## 联调示例
+
+单条：
 
 ```bash
 curl -X POST "https://<host>/api/integrations/erp/procurement-progress" \
   -H "Content-Type: application/json" \
   -H "X-Api-Key: ProjectShow-ERP-2026" \
   -d "{\"work_no\":\"GW25095\",\"progress\":80}"
+```
+
+批量：
+
+```bash
+curl -X POST "https://<host>/api/integrations/erp/procurement-progress" \
+  -H "Content-Type: application/json" \
+  -H "X-Api-Key: ProjectShow-ERP-2026" \
+  -d "{\"items\":[{\"work_no\":\"GW25095\",\"progress\":80},{\"work_no\":\"GW26001\",\"progress\":50}]}"
 ```
 
 ## 服务端配置
